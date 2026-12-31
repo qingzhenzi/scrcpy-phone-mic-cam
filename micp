@@ -1,0 +1,487 @@
+#!/usr/bin/env bash
+# micp - 把手机麦克风通过 scrcpy 变成电脑的系统麦克风输入
+#
+# 原理: 常驻虚拟设备 scrcpy_mic(虚拟声卡) + PhoneMic-scrcpy(output.phone_mic 虚拟麦克风源),
+#       由 systemd user 服务 micp-device.service 在登录时创建并一直存在(应用里始终能看到),
+#       micp 只负责把 scrcpy 的播放锁定到虚拟声卡(绝不走扬声器), 并把默认麦克风切到 PhoneMic-scrcpy。
+#
+# 用法:
+#   micp              前台启动, Ctrl+C 停止并自动恢复
+#   micp start -d     后台启动(日志写入 $XDG_RUNTIME_DIR/micp/micp.log)
+#   micp stop         停止并恢复原来的默认扬声器/麦克风
+#   micp status       查看运行状态和音频路由
+#   micp restart      重启(后台)
+#   micp start -- <scrcpy 参数...>   额外参数透传给 scrcpy, 如 --audio-buffer=200
+
+set -u
+
+SELF="$(readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")"
+SINK_NAME="scrcpy_mic"
+MONITOR_NAME="scrcpy_mic.monitor"
+SOURCE_NAME="output.phone_mic"
+STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/micp"
+PID_FILE="$STATE_DIR/main.pid"
+SCRCPY_PID_FILE="$STATE_DIR/scrcpy.pid"
+MODULE_FILE="$STATE_DIR/module.id"
+OLD_SINK_FILE="$STATE_DIR/old-sink"
+OLD_SOURCE_FILE="$STATE_DIR/old-source"
+LOG_FILE="$STATE_DIR/micp.log"
+LOCK_FILE="$STATE_DIR/lock"
+
+mkdir -p "$STATE_DIR"
+
+# ---- 全局状态(cleanup 用) ----
+SCRCPY_PID=""
+GUARD_PID=""
+MODULE_ID=""
+OLD_SINK=""
+OLD_SOURCE=""
+CLEANUP_DONE=0
+
+msg() {
+  local line="[micp] $*"
+  printf '%s\n' "$line"
+  printf '%s %s\n' "$(date '+%F %T' 2>/dev/null)" "$line" >>"$LOG_FILE" 2>/dev/null || true
+}
+err() {
+  local line="[micp] $*"
+  printf '%s\n' "$line" >&2
+  printf '%s %s\n' "$(date '+%F %T' 2>/dev/null)" "$line" >>"$LOG_FILE" 2>/dev/null || true
+}
+
+usage() {
+  cat <<EOF
+micp - 手机麦克风 -> 系统麦克风 (via scrcpy)
+
+  micp                前台启动, Ctrl+C 停止并自动恢复
+  micp start          同上
+  micp start -d       后台启动
+  micp stop           停止并恢复原来的默认设备
+  micp status         查看运行状态与音频路由
+  micp restart        重启(后台)
+  micp device-on      创建常驻虚拟麦克风设备(一般不用, 服务已开机自启)
+  micp device-off     移除常驻虚拟麦克风设备
+  micp start -d -- <参数...>   透传参数给 scrcpy, 如 --audio-buffer=200
+
+虚拟麦克风 PhoneMic-scrcpy 由 micp-device.service 常驻创建, 登录后一直存在,
+在应用(Zoom/Discord/OBS/浏览器)里把麦克风选为: PhoneMic-scrcpy
+EOF
+}
+
+# ---- 查询 helpers ----
+main_pid() {
+  [ -f "$PID_FILE" ] || return 1
+  local p
+  p="$(cat "$PID_FILE" 2>/dev/null)" || return 1
+  [ -n "$p" ] || return 1
+  printf '%s' "$p"
+}
+is_main_running() {
+  local p
+  p="$(main_pid)" || return 1
+  [ "$p" != "$$" ] && kill -0 "$p" 2>/dev/null
+}
+sink_exists() {
+  pactl list short sinks 2>/dev/null | awk -v n="$1" '$2==n{f=1} END{exit !f}'
+}
+source_exists() {
+  pactl list short sources 2>/dev/null | awk -v n="$1" '$2==n{f=1} END{exit !f}'
+}
+sink_id_of() {
+  pactl list short sinks 2>/dev/null | awk -v n="$1" '$2==n{print $1; exit}'
+}
+sink_name_of_id() {
+  pactl list short sinks 2>/dev/null | awk -v i="$1" '$1==i{print $2; exit}'
+}
+first_other_sink() {
+  pactl list short sinks 2>/dev/null | awk -v n="$SINK_NAME" '$2!=n{print $2; exit}'
+}
+first_other_source() {
+  pactl list short sources 2>/dev/null | awk -v n="$SOURCE_NAME" -v m="$MONITOR_NAME" '$2!=n && $2!=m{print $2; exit}'
+}
+device_ready() {
+  sink_exists "$SINK_NAME" && source_exists "$SOURCE_NAME"
+}
+# 确保常驻虚拟设备存在: 优先 systemd 服务, 失败则直接调 micp-device up 兜底(设备仍常驻不卸载)
+ensure_device() {
+  device_ready && return 0
+  if systemctl --user cat micp-device.service >/dev/null 2>&1; then
+    systemctl --user start micp-device.service 2>/dev/null || true
+    local i=0
+    while [ $i -lt 50 ] && ! device_ready; do sleep 0.1; i=$((i + 1)); done
+    device_ready && return 0
+  fi
+  if command -v micp-device >/dev/null 2>&1; then
+    micp-device up 2>/dev/null || true
+    local j=0
+    while [ $j -lt 50 ] && ! device_ready; do sleep 0.1; j=$((j + 1)); done
+  fi
+  device_ready
+}
+find_module_id() {
+  pactl list modules short 2>/dev/null | awk -v s="sink_name=$SINK_NAME" '$0 ~ s {print $1; exit}'
+}
+pick_restore_sink() {
+  local c=""
+  for c in "$OLD_SINK" "$(cat "$OLD_SINK_FILE" 2>/dev/null)"; do
+    if [ -n "$c" ] && [ "$c" != "$SINK_NAME" ] && sink_exists "$c"; then
+      printf '%s' "$c"; return 0
+    fi
+  done
+  first_other_sink
+}
+pick_restore_source() {
+  local c=""
+  for c in "$OLD_SOURCE" "$(cat "$OLD_SOURCE_FILE" 2>/dev/null)"; do
+    if [ -n "$c" ] && [ "$c" != "$SOURCE_NAME" ] && [ "$c" != "$MONITOR_NAME" ] && source_exists "$c"; then
+      printf '%s' "$c"; return 0
+    fi
+  done
+  first_other_source
+}
+
+# 清理残留(主进程已死/被杀时用): 杀掉残留 scrcpy、恢复默认设备、卸载虚拟声卡、删状态文件
+cleanup_leftover() {
+  local spid="" rsink="" rsource="" mid=""
+  [ -f "$SCRCPY_PID_FILE" ] && spid="$(cat "$SCRCPY_PID_FILE" 2>/dev/null)"
+  if [ -n "$spid" ] && kill -0 "$spid" 2>/dev/null; then
+    kill -TERM "$spid" 2>/dev/null
+    sleep 2
+    kill -KILL "$spid" 2>/dev/null
+  fi
+  # 设备是常驻的(systemd 服务管理), 残留清理不卸载设备; 仅当默认麦克风还停在虚拟源时才恢复
+  local cur_src
+  cur_src="$(pactl get-default-source 2>/dev/null)"
+  if [ "$cur_src" = "$SOURCE_NAME" ] || [ "$cur_src" = "$MONITOR_NAME" ]; then
+    rsource="$(pick_restore_source)"
+    [ -n "$rsource" ] && pactl set-default-source "$rsource" 2>/dev/null
+  fi
+  if [ "$(pactl get-default-sink 2>/dev/null)" = "$SINK_NAME" ]; then
+    rsink="$(pick_restore_sink)"
+    [ -n "$rsink" ] && pactl set-default-sink "$rsink" 2>/dev/null
+  fi
+  rm -f "$PID_FILE" "$SCRCPY_PID_FILE" "$MODULE_FILE" "$OLD_SINK_FILE" "$OLD_SOURCE_FILE"
+}
+
+# 正常退出时的清理(信号/ scrcpy 退出 / Ctrl+C 都会走这里)
+cleanup() {
+  [ "$CLEANUP_DONE" = 1 ] && return 0
+  CLEANUP_DONE=1
+  trap - EXIT INT TERM
+
+  if [ -n "$GUARD_PID" ]; then
+    kill "$GUARD_PID" 2>/dev/null
+    wait "$GUARD_PID" 2>/dev/null
+  fi
+  if [ -n "$SCRCPY_PID" ] && kill -0 "$SCRCPY_PID" 2>/dev/null; then
+    kill -TERM "$SCRCPY_PID" 2>/dev/null
+    local i=0
+    while [ $i -lt 25 ] && kill -0 "$SCRCPY_PID" 2>/dev/null; do
+      sleep 0.2; i=$((i + 1))
+    done
+    kill -KILL "$SCRCPY_PID" 2>/dev/null
+    wait "$SCRCPY_PID" 2>/dev/null
+  fi
+
+  local rsink rsource mid
+  rsource="$(pick_restore_source)"
+  [ -n "$rsource" ] && pactl set-default-source "$rsource" 2>/dev/null
+  # 默认输出从未被改过(外科手术式路由), 仅当它还停在虚拟声卡(旧版脚本残留)时才恢复
+  if [ "$(pactl get-default-sink 2>/dev/null)" = "$SINK_NAME" ]; then
+    rsink="$(pick_restore_sink)"
+    [ -n "$rsink" ] && pactl set-default-sink "$rsink" 2>/dev/null
+  fi
+
+  # 虚拟麦克风设备常驻不卸载(应用里始终能看到), 需要移除时用 micp device-off
+  rm -f "$PID_FILE" "$SCRCPY_PID_FILE" "$MODULE_FILE" "$OLD_SINK_FILE" "$OLD_SOURCE_FILE"
+  msg "已停止, 已恢复原来的默认麦克风 (虚拟麦克风设备常驻保留)"
+}
+
+# 把【本进程启动的那个】scrcpy 的播放流强制锁定到虚拟声卡
+# 注意按 client -> application.process.id 精确匹配 SCRCPY_PID, 不碰用户自己开的其它 scrcpy 实例
+# 刻意不改系统默认输出: 否则 WirePlumber 会把所有跟随默认的播放(Firefox 等)一起灌进虚拟声卡,
+# 导致全系统静音且"麦克风"里混入系统音频。外科手术式只搬我们自己的流, monitor 里只有手机麦克风。
+enforce_routing() {
+  local target_id
+  target_id="$(sink_id_of "$SINK_NAME")"
+  [ -n "$target_id" ] || return 0
+  [ -n "$SCRCPY_PID" ] || return 0
+  [ "$(pactl get-default-source 2>/dev/null)" = "$SOURCE_NAME" ] || \
+    pactl set-default-source "$SOURCE_NAME" 2>/dev/null
+  local -A client_pid=()
+  local cid cpid
+  while read -r cid cpid; do
+    [ -n "$cid" ] && client_pid["$cid"]="$cpid"
+  done <<EOF
+$(pactl list clients 2>/dev/null | awk '
+  /^Client #/ { id=$2; sub("#", "", id) }
+  /application\.process\.id[[:space:]]*=/ {
+    v=$0; sub(/^.*=[[:space:]]*"/, "", v); sub(/"$/, "", v); print id, v
+  }
+')
+EOF
+  local input_id sink client
+  while read -r input_id sink client; do
+    [ -n "$input_id" ] || continue
+    [ "${client_pid[$client]:-}" = "$SCRCPY_PID" ] || continue
+    [ "$sink" != "$target_id" ] && pactl move-sink-input "$input_id" "$SINK_NAME" 2>/dev/null
+  done <<EOF
+$(pactl list sink-inputs 2>/dev/null | awk '
+  function flush() { if (app == "scrcpy" && id != "") print id, sink, client }
+  /^Sink Input #/ { flush(); id=$3; sub("#", "", id); app=""; sink=""; client="" }
+  /^[[:space:]]+Sink:/ { sink=$2 }
+  /^[[:space:]]+Client:/ { client=$2 }
+  /application\.name[[:space:]]*=[[:space:]]*"scrcpy"/ { app="scrcpy" }
+  END { flush() }
+')
+EOF
+  return 0
+}
+
+run_main() {
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  exec 9>"$LOCK_FILE"
+  if ! flock -n 9; then
+    err "micp 已经在运行(锁被占用), 用 micp status 查看"
+    exit 1
+  fi
+
+  if is_main_running; then
+    err "micp 已经在运行 (PID $(main_pid)), 用 micp status 查看, micp stop 停止"
+    trap - EXIT INT TERM
+    exit 1
+  fi
+
+  # 清理上次崩溃/SIGKILL 残留的状态与设备
+  if [ -f "$PID_FILE" ]; then
+    msg "发现上次残留状态, 先清理"
+    cleanup_leftover
+  fi
+
+  printf '%s' "$$" >"$PID_FILE"
+
+  OLD_SINK="$(pactl get-default-sink 2>/dev/null)"
+  [ "$OLD_SINK" = "$SINK_NAME" ] && OLD_SINK="$(first_other_sink)"
+  OLD_SOURCE="$(pactl get-default-source 2>/dev/null)"
+  { [ "$OLD_SOURCE" = "$SOURCE_NAME" ] || [ "$OLD_SOURCE" = "$MONITOR_NAME" ]; } && OLD_SOURCE="$(first_other_source)"
+  printf '%s' "$OLD_SINK" >"$OLD_SINK_FILE"
+  printf '%s' "$OLD_SOURCE" >"$OLD_SOURCE_FILE"
+
+  if ! ensure_device; then
+    err "虚拟麦克风设备不可用, 先运行: micp device-on"
+    exit 1
+  fi
+  msg "虚拟麦克风常驻设备就绪 (PhoneMic-scrcpy)"
+
+  # 默认麦克风输入切到常驻虚拟源 PhoneMic-scrcpy(不动默认扬声器输出)
+  pactl set-default-source "$SOURCE_NAME" 2>/dev/null
+
+  msg "启动 scrcpy (手机麦克风 -> PhoneMic-scrcpy, 不走扬声器)..."
+  scrcpy --no-video --audio-source=mic --audio-codec=raw --select-tcpip "$@" &
+  SCRCPY_PID=$!
+  printf '%s' "$SCRCPY_PID" >"$SCRCPY_PID_FILE"
+
+  # 路由守护: 每 0.5s 检查一次, 任何漏到扬声器的 scrcpy 流立即拉回虚拟声卡
+  (
+    n=0
+    while kill -0 "$SCRCPY_PID" 2>/dev/null; do
+      enforce_routing
+      n=$((n + 1))
+      # 启动头几秒流刚建立时高频纠偏(防漏音到扬声器), 之后降到 0.5s 低频维持
+      if [ "$n" -le 150 ]; then sleep 0.02; else sleep 0.5; fi
+    done
+  ) &
+  GUARD_PID=$!
+
+  msg "运行中 (main=$$ scrcpy=$SCRCPY_PID)。在应用里把麦克风选为 PhoneMic-scrcpy; Ctrl+C 或 micp stop 停止。"
+
+  wait "$SCRCPY_PID" 2>/dev/null
+  local code=$?
+  GUARD_PID_SAVE="$GUARD_PID"; GUARD_PID=""
+  [ -n "$GUARD_PID_SAVE" ] && { kill "$GUARD_PID_SAVE" 2>/dev/null; wait "$GUARD_PID_SAVE" 2>/dev/null; }
+  if [ "$code" -ne 0 ]; then
+    msg "scrcpy 已退出 (exit=$code)"
+  fi
+  exit "$code"
+}
+
+start_foreground() {
+  run_main "$@"
+}
+
+start_detach() {
+  if is_main_running; then
+    msg "micp 已经在运行 (PID $(main_pid)), 不重复启动"
+    return 0
+  fi
+  : >"$LOG_FILE" 2>/dev/null || true
+  setsid nohup "$SELF" _run "$@" >>"$LOG_FILE" 2>&1 </dev/null &
+  local i=0 pid=""
+  while [ $i -lt 100 ]; do
+    if [ -f "$SCRCPY_PID_FILE" ] && [ -f "$PID_FILE" ]; then
+      pid="$(main_pid)" || pid=""
+      if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        msg "已后台启动 (main=$pid)。停止: micp stop | 状态: micp status | 日志: $LOG_FILE"
+        return 0
+      fi
+    fi
+    sleep 0.1; i=$((i + 1))
+  done
+  err "启动失败, 最近日志:"
+  tail -20 "$LOG_FILE" >&2 2>/dev/null
+  return 1
+}
+
+cmd_stop() {
+  local pid="" i=0
+  pid="$(main_pid)" || pid=""
+  if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+    if [ -f "$PID_FILE" ] || [ -f "$SCRCPY_PID_FILE" ]; then
+      cleanup_leftover
+      msg "主进程不在, 已清理残留状态 (常驻虚拟麦克风设备保留)"
+    else
+      msg "micp 未在运行 (虚拟麦克风设备常驻中, micp device-off 可移除)"
+    fi
+    return 0
+  fi
+  msg "正在停止 micp (PID $pid)..."
+  kill -TERM "$pid" 2>/dev/null
+  while [ $i -lt 50 ] && kill -0 "$pid" 2>/dev/null; do
+    sleep 0.1; i=$((i + 1))
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    err "主进程无响应, 强制结束并清理残留"
+    kill -KILL "$pid" 2>/dev/null
+    sleep 0.3
+    cleanup_leftover
+  fi
+  # 最后兜底确认: 主进程已死但状态文件还在才清残留(设备常驻不卸载)
+  if [ -f "$PID_FILE" ] || [ -f "$SCRCPY_PID_FILE" ]; then
+    cleanup_leftover
+  fi
+  msg "已停止"
+}
+
+cmd_status() {
+  local rc=0 pid="" spid="" mid=""
+  if is_main_running; then
+    pid="$(main_pid)"
+    echo "状态: 运行中 (main PID $pid)"
+  else
+    echo "状态: 未运行"
+    rc=1
+  fi
+  [ -f "$SCRCPY_PID_FILE" ] && spid="$(cat "$SCRCPY_PID_FILE" 2>/dev/null)"
+  if [ -n "${spid:-}" ] && kill -0 "$spid" 2>/dev/null; then
+    echo "scrcpy: PID $spid 存活"
+  else
+    echo "scrcpy: 未运行"
+  fi
+  echo "常驻设备服务: $(systemctl --user is-active micp-device.service 2>/dev/null || echo '无') (micp-device.service)"
+  echo "虚拟声卡 $SINK_NAME: $(sink_exists "$SINK_NAME" && echo '存在' || echo '不存在')"
+  echo "PhoneMic 源 $SOURCE_NAME: $(pactl list short sources 2>/dev/null | awk -v n="$SOURCE_NAME" '$2==n{print $NF; exit}')"
+  echo "默认输出: $(pactl get-default-sink 2>/dev/null)"
+  echo "默认输入: $(pactl get-default-source 2>/dev/null)"
+  echo "scrcpy 播放流路由:"
+  local -A client_pid=()
+  local cid cpid
+  while read -r cid cpid; do
+    [ -n "$cid" ] && client_pid["$cid"]="$cpid"
+  done <<EOF
+$(pactl list clients 2>/dev/null | awk '
+  /^Client #/ { id=$2; sub("#", "", id) }
+  /application\.process\.id[[:space:]]*=/ {
+    v=$0; sub(/^.*=[[:space:]]*"/, "", v); sub(/"$/, "", v); print id, v
+  }
+')
+EOF
+  local found=0 iid sid owner tag
+  while read -r iid sid cid; do
+    [ -n "$iid" ] || continue
+    found=1
+    owner="${client_pid[$cid]:-?}"
+    tag="[其它 scrcpy]"; [ "$owner" = "${spid:-}" ] && [ -n "${spid:-}" ] && tag="[micp 的 scrcpy]"
+    echo "  sink-input #$iid (pid=$owner) $tag -> $(sink_name_of_id "$sid")"
+  done <<EOF
+$(pactl list sink-inputs 2>/dev/null | awk '
+  function flush() { if (app == "scrcpy" && id != "") print id, sink, client }
+  /^Sink Input #/ { flush(); id=$3; sub("#", "", id); app=""; sink=""; client="" }
+  /^[[:space:]]+Sink:/ { sink=$2 }
+  /^[[:space:]]+Client:/ { client=$2 }
+  /application\.name[[:space:]]*=[[:space:]]*"scrcpy"/ { app="scrcpy" }
+  END { flush() }
+' 2>/dev/null)
+EOF
+  [ "$found" = 0 ] && echo "  (暂无 scrcpy 音频流)"
+  return $rc
+}
+
+cmd_device_on() {
+  if systemctl --user cat micp-device.service >/dev/null 2>&1; then
+    systemctl --user start micp-device.service 2>/dev/null || true
+  fi
+  if ! device_ready && command -v micp-device >/dev/null 2>&1; then micp-device up; fi
+  if device_ready; then
+    msg "虚拟麦克风常驻设备已就绪: PhoneMic-scrcpy (应用里一直能看到)"
+  else
+    err "创建失败: 检查 systemctl --user status micp-device"
+    return 1
+  fi
+}
+cmd_device_off() {
+  if is_main_running; then
+    err "micp 正在运行, 先 micp stop 再移除设备"
+    return 1
+  fi
+  systemctl --user stop micp-device.service 2>/dev/null || true
+  command -v micp-device >/dev/null 2>&1 && micp-device down
+  sleep 0.3
+  if device_ready; then
+    err "设备仍存在(可能归属其他会话), 未完全移除"
+    return 1
+  fi
+  local cur
+  cur="$(pactl get-default-source 2>/dev/null)"
+  if [ "$cur" = "$SOURCE_NAME" ] || [ "$cur" = "$MONITOR_NAME" ]; then
+    local r; r="$(first_other_source)"
+    [ -n "$r" ] && pactl set-default-source "$r" 2>/dev/null
+  fi
+  msg "虚拟麦克风设备已移除 (micp device-on 可重新创建)"
+}
+
+# ---- dispatch ----
+case "${1:-start}" in
+  start)
+    shift
+    DETACH=0
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -d|--detach|--background) DETACH=1; shift ;;
+        --) shift; break ;;
+        *) break ;;
+      esac
+    done
+    if [ "$DETACH" = 1 ]; then start_detach "$@"; else start_foreground "$@"; fi
+    ;;
+  _run)
+    shift
+    run_main "$@"
+    ;;
+  stop) cmd_stop ;;
+  device-on) cmd_device_on ;;
+  device-off) cmd_device_off ;;
+  status) cmd_status ;;
+  restart)
+    cmd_stop
+    sleep 0.3
+    start_detach ;;
+  -h|--help|help) usage ;;
+  *)
+    err "未知命令: ${1:-}"
+    usage >&2
+    exit 2
+    ;;
+esac

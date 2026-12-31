@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# micp-device - 常驻虚拟麦克风设备管理 (systemd user 服务 micp-device.service 调用)
+#   up:   创建 scrcpy_mic 虚拟声卡 + phone_mic 虚拟麦克风源(常驻, 直到服务停止)
+#   down: 卸载它们
+# 设备常驻后, 任何应用的麦克风列表里都会一直有 "PhoneMic-scrcpy",
+# 没开 scrcpy 时它是静音源, 开了 micp 就是手机麦克风。
+set -u
+
+sink_exists()   { pactl list short sinks   2>/dev/null | awk -v n="$1" '$2==n{f=1} END{exit !f}'; }
+source_exists() { pactl list short sources 2>/dev/null | awk -v n="$1" '$2==n{f=1} END{exit !f}'; }
+wait_for() { # $1=kind(sink|source) $2=name
+  local i=0
+  while [ $i -lt 50 ]; do
+    if [ "$1" = sink ]; then sink_exists "$2" && return 0; else source_exists "$2" && return 0; fi
+    sleep 0.2; i=$((i + 1))
+  done
+  return 1
+}
+unload_all_matching() { # $1=pattern in module arguments; loop unload every match
+  local id
+  while id="$(pactl list modules short 2>/dev/null | awk -v p="$1" '$0 ~ p {print $1; exit}')"; [ -n "$id" ]; do
+    pactl unload-module "$id" 2>/dev/null || break
+  done
+}
+
+case "${1:-up}" in
+  up)
+    for _ in $(seq 1 50); do pactl info >/dev/null 2>&1 && break; sleep 0.2; done
+    pactl info >/dev/null 2>&1 || { echo "micp-device: PulseAudio/PipeWire 未就绪" >&2; exit 1; }
+    if ! sink_exists scrcpy_mic; then
+      pactl load-module module-null-sink sink_name=scrcpy_mic \
+        'sink_properties=device.description=PhoneMic-scrcpy' >/dev/null
+    fi
+    wait_for sink scrcpy_mic || { echo "micp-device: scrcpy_mic 创建超时" >&2; exit 1; }
+    if ! source_exists output.phone_mic; then
+      pactl load-module module-virtual-source source_name=phone_mic master=scrcpy_mic.monitor \
+        'source_properties=device.description=PhoneMic-scrcpy' >/dev/null
+    fi
+    wait_for source output.phone_mic || { echo "micp-device: phone_mic 创建超时" >&2; exit 1; }
+    ;;
+  down)
+    unload_all_matching 'source_name=phone_mic'
+    unload_all_matching 'sink_name=scrcpy_mic'
+    ;;
+  *) echo "usage: micp-device up|down" >&2; exit 2 ;;
+esac

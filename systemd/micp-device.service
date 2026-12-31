@@ -1,0 +1,14 @@
+[Unit]
+Description=micp virtual microphone (scrcpy_mic sink + Phone Mic source)
+After=pipewire-pulse.service wireplumber.service
+
+[Service]
+Type=simple
+ExecStartPre=%h/.local/bin/micp-device up
+ExecStart=/bin/sleep infinity
+ExecStopPost=%h/.local/bin/micp-device down
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

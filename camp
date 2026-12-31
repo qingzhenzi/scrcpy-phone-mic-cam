@@ -1,0 +1,518 @@
+#!/usr/bin/env bash
+# camp - 把手机摄像头(前后)映射到电脑为虚拟摄像头 PhoneCam (/dev/video10)
+#
+# 原理: scrcpy 原生相机源(--video-source=camera)直采手机摄像头, 不镜像屏幕、
+#       无相机 App 界面, 再经 --v4l2-sink 推到 v4l2loopback 设备 /dev/video10。
+#       电脑里它就是一个普通 UVC 摄像头, Zoom/腾讯会议/浏览器/OBS 选 "PhoneCam" 即可。
+# 虚拟设备由内核模块 v4l2loopback 常驻提供(/etc/modprobe.d 开机自启), 不随 camp 起停销毁。
+# 旧的屏幕镜像方式仍保留为 --screen 回退(需手机上打开相机 App)。
+#
+# 用法:
+#   camp                        前台启动后摄(无参数时复用上次前后选择)
+#   camp start -d               后台启动
+#   camp front [-d]             前摄
+#   camp back [-d]              后摄(默认)
+#   camp screen [-d]            回退: 屏幕镜像(手机需打开相机 App, 画面含 App 界面)
+#   camp stop | status | restart [--front|--back]
+#   camp camera                 仅 screen 模式用: 在手机上打开相机 App
+#
+# camp 的可选参数(放在 -- 之前):
+#   --front / --back                选前/后摄
+#   --camera-id=N                   按 id 选(Pixel 8a: 0=后摄 1=前摄, 可用 camp list 查看)
+#   --size=1280x720                 分辨率(默认 1280x720)
+#   --fps=60                        帧率(默认 60)
+#   --rotate=90                     画面旋转(默认: 前摄 90 摆正/后摄 0; --rotate=none 不旋转)
+#   --screen                        同 camp screen
+#   camp start -d -- <scrcpy 参数>  -- 之后的透传给 scrcpy, 如 --video-buffer=100
+
+set -u
+
+DEVICE="/dev/video10"
+DEV_NAME="PhoneCam"
+STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/camp"
+PID_FILE="$STATE_DIR/main.pid"
+SCRCPY_PID_FILE="$STATE_DIR/scrcpy.pid"
+CONFIG_FILE="$STATE_DIR/config"
+LOG_FILE="$STATE_DIR/camp.log"
+LOCK_FILE="$STATE_DIR/lock"
+mkdir -p "$STATE_DIR"
+
+SCRCPY_PID=""
+CLEANUP_DONE=0
+
+msg() {
+  local line="[camp] $*"
+  printf '%s\n' "$line"
+  printf '%s %s\n' "$(date '+%F %T' 2>/dev/null)" "$line" >>"$LOG_FILE" 2>/dev/null || true
+}
+err() {
+  local line="[camp] $*"
+  printf '%s\n' "$line" >&2
+  printf '%s %s\n' "$(date '+%F %T' 2>/dev/null)" "$line" >>"$LOG_FILE" 2>/dev/null || true
+}
+
+usage() {
+  cat <<EOF
+camp - 手机摄像头 -> 电脑虚拟摄像头 $DEV_NAME ($DEVICE)
+
+  camp                    前台启动(默认后摄, 无参数复用上次选择)
+  camp start -d           后台启动
+  camp front [-d]         前摄(自拍, 自动摆正)
+  camp back [-d]          后摄(默认)
+  camp screen [-d]        回退: 屏幕镜像(需在手机上打开相机 App, 画面含界面)
+  camp stop               停止
+  camp status             状态
+  camp restart [--front|--back]  重启并切换前后
+  camp reset [--front|--back]   快速重置: 重启 camp+OBS 重新协商格式(会关闭 OBS, 录制/推流中勿用)
+  camp camera             screen 模式: 在手机上打开相机 App
+  camp list               列出手机摄像头 id
+
+可选: --size=1280x720 --fps=30 --rotate=90|--rotate=none --camera-id=N
+透传: camp start -d -- <scrcpy 参数...>（如 --video-buffer=100）
+
+电脑应用里选摄像头: $DEV_NAME。切换前后用 camp front/camp back（自动重启推流）。
+EOF
+}
+
+# ---------- 参数解析(全局 P_*) ----------
+P_MODE=""; P_FACING=""; P_CAMERA_ID=""; P_SIZE=""; P_FPS=""; P_ROTATE=""; P_DETACH=0
+PASSTHRU=()
+SCRCPY_ARGS=()
+
+load_saved() {
+  local k v
+  P_MODE="native"; P_FACING="back"; P_CAMERA_ID=""; P_SIZE="1280x720"; P_FPS="60"; P_ROTATE=""
+  [ -f "$CONFIG_FILE" ] || return 0
+  while IFS='=' read -r k v; do
+    case "$k" in
+      MODE) [ -n "$v" ] && P_MODE="$v" ;;
+      FACING) [ -n "$v" ] && P_FACING="$v" ;;
+      CAMERA_ID) P_CAMERA_ID="$v" ;;
+      SIZE) [ -n "$v" ] && P_SIZE="$v" ;;
+      FPS) [ -n "$v" ] && P_FPS="$v" ;;
+      ROTATE) P_ROTATE="$v" ;;
+    esac
+  done < "$CONFIG_FILE"
+}
+saved_config_str() {
+  # 规范化为与 config_str 相同格式; ROTATE 存的是原始值(空=按 facing 默认)
+  local k v mode="native" facing="back" cid="" size="1280x720" fps="" rot_raw="" rot
+  [ -f "$CONFIG_FILE" ] || { printf ''; return 0; }
+  while IFS='=' read -r k v; do
+    case "$k" in
+      MODE) [ -n "$v" ] && mode="$v" ;;
+      FACING) [ -n "$v" ] && facing="$v" ;;
+      CAMERA_ID) cid="$v" ;;
+      SIZE) [ -n "$v" ] && size="$v" ;;
+      FPS) fps="$v" ;;
+      ROTATE) rot_raw="$v" ;;
+    esac
+  done < "$CONFIG_FILE"
+  if [ -n "$rot_raw" ]; then rot="$rot_raw"
+  elif [ "$facing" = "front" ]; then rot="90"
+  else rot="0"; fi
+  printf 'MODE=%s;FACING=%s;CAMERA_ID=%s;SIZE=%s;FPS=%s;ROTATE=%s;' "$mode" "$facing" "$cid" "$size" "$fps" "$rot"
+}
+resolve_rotate() {
+  if [ -n "$P_ROTATE" ]; then printf '%s' "$P_ROTATE"
+  elif [ "$P_FACING" = "front" ]; then printf '90'
+  else printf '0'; fi
+}
+config_str() { printf 'MODE=%s;FACING=%s;CAMERA_ID=%s;SIZE=%s;FPS=%s;ROTATE=%s;' \
+  "$P_MODE" "$P_FACING" "$P_CAMERA_ID" "$P_SIZE" "$P_FPS" "$(resolve_rotate)"; }
+save_config() {
+  {
+    printf 'MODE=%s\n' "$P_MODE"
+    printf 'FACING=%s\n' "$P_FACING"
+    printf 'CAMERA_ID=%s\n' "$P_CAMERA_ID"
+    printf 'SIZE=%s\n' "$P_SIZE"
+    printf 'FPS=%s\n' "$P_FPS"
+    printf 'ROTATE=%s\n' "$P_ROTATE"
+  } > "$CONFIG_FILE" 2>/dev/null || true
+}
+has_passthru() {
+  local a
+  [ ${#PASSTHRU[@]} -gt 0 ] || return 1
+  for a in "${PASSTHRU[@]}"; do case "$a" in $1) return 0 ;; esac; done
+  return 1
+}
+
+parse_start_args() {
+  load_saved
+  P_DETACH=0
+  PASSTHRU=()
+  local seen_dd=0
+  while [ $# -gt 0 ]; do
+    if [ "$seen_dd" = 1 ]; then PASSTHRU+=("$1"); shift; continue; fi
+    case "$1" in
+      start) ;;
+      front) P_FACING="front"; P_CAMERA_ID="" ;;
+      back) P_FACING="back"; P_CAMERA_ID="" ;;
+      screen) P_MODE="screen" ;;
+      native) P_MODE="native" ;;
+      --front) P_FACING="front"; P_CAMERA_ID="" ;;
+      --back) P_FACING="back"; P_CAMERA_ID="" ;;
+      --screen) P_MODE="screen" ;;
+      --native) P_MODE="native" ;;
+      --facing=*) P_FACING="${1#--facing=}"; P_CAMERA_ID="" ;;
+      --facing)
+        shift; [ $# -gt 0 ] || { err "--facing 需要值 front|back|external"; return 2; }
+        P_FACING="$1"; P_CAMERA_ID="" ;;
+      --camera-id=*) P_CAMERA_ID="${1#--camera-id=}"; case "$P_CAMERA_ID" in 0) P_FACING="back" ;; 1) P_FACING="front" ;; *) P_FACING="external" ;; esac ;;
+      --camera-id)
+        shift; [ $# -gt 0 ] || { err "--camera-id 需要值"; return 2; }
+        P_CAMERA_ID="$1"; case "$P_CAMERA_ID" in 0) P_FACING="back" ;; 1) P_FACING="front" ;; *) P_FACING="external" ;; esac ;;
+      --size=*) P_SIZE="${1#--size=}" ;;
+      --size) shift; [ $# -gt 0 ] || { err "--size 需要值 如 1280x720"; return 2; }; P_SIZE="$1" ;;
+      --fps=*) P_FPS="${1#--fps=}" ;;
+      --fps) shift; [ $# -gt 0 ] || { err "--fps 需要值"; return 2; }; P_FPS="$1" ;;
+      --rotate=*) P_ROTATE="${1#--rotate=}" ;;
+      --rotate) shift; [ $# -gt 0 ] || { err "--rotate 需要 0|90|180|270|none"; return 2; }; P_ROTATE="$1" ;;
+      -d|--detach|--background) P_DETACH=1 ;;
+      --) seen_dd=1 ;;
+      *) PASSTHRU+=("$1") ;;
+    esac
+    shift
+  done
+}
+
+# ---------- 进程 ----------
+main_pid() {
+  [ -f "$PID_FILE" ] || return 1
+  local p; p="$(cat "$PID_FILE" 2>/dev/null)" || return 1
+  [ -n "$p" ] || return 1
+  printf '%s' "$p"
+}
+is_main_running() {
+  local p; p="$(main_pid)" || return 1
+  [ "$p" != "$$" ] && kill -0 "$p" 2>/dev/null
+}
+device_ready() { [ -e "$DEVICE" ]; }
+
+ensure_device() {
+  device_ready && return 0
+  modinfo v4l2loopback >/dev/null 2>&1 || {
+    err "未找到 v4l2loopback 模块, 请先安装: sudo pacman -S v4l2loopback-dkms"
+    return 1
+  }
+  msg "加载 v4l2loopback 模块(设备 $DEVICE / $DEV_NAME)..."
+  sudo -n modprobe v4l2loopback 2>/dev/null || sudo modprobe v4l2loopback || return 1
+  local i=0
+  while [ $i -lt 50 ] && ! device_ready; do sleep 0.1; i=$((i + 1)); done
+  device_ready
+}
+
+cleanup() {
+  [ "$CLEANUP_DONE" = 1 ] && return 0
+  CLEANUP_DONE=1
+  trap - EXIT INT TERM
+  if [ -n "$SCRCPY_PID" ] && kill -0 "$SCRCPY_PID" 2>/dev/null; then
+    kill -TERM "$SCRCPY_PID" 2>/dev/null
+    local i=0
+    while [ $i -lt 25 ] && kill -0 "$SCRCPY_PID" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
+    kill -KILL "$SCRCPY_PID" 2>/dev/null
+    wait "$SCRCPY_PID" 2>/dev/null
+  fi
+  rm -f "$PID_FILE" "$SCRCPY_PID_FILE"
+  msg "已停止 (虚拟摄像头 $DEV_NAME 保留在列表中)"
+}
+
+build_scrcpy_args() {
+  SCRCPY_ARGS=(--select-tcpip --no-window --no-audio --v4l2-sink="$DEVICE")
+  if [ "$P_MODE" = "native" ]; then
+    SCRCPY_ARGS+=(--video-source=camera)
+    if has_passthru '--camera-id*'; then
+      :
+    elif has_passthru '--camera-facing*'; then
+      :
+    elif [ -n "$P_CAMERA_ID" ]; then
+      SCRCPY_ARGS+=(--camera-id="$P_CAMERA_ID")
+    else
+      SCRCPY_ARGS+=(--camera-facing="$P_FACING")
+    fi
+    has_passthru '--camera-size*' || SCRCPY_ARGS+=(--camera-size="$P_SIZE")
+    if [ -n "$P_FPS" ]; then
+      has_passthru '--camera-fps*' || SCRCPY_ARGS+=(--camera-fps="$P_FPS")
+    fi
+    local rot; rot="$(resolve_rotate)"
+    if [ "$rot" != "0" ] && [ "$rot" != "none" ]; then
+      has_passthru '--capture-orientation*' || SCRCPY_ARGS+=(--capture-orientation="$rot")
+    fi
+  fi
+  [ ${#PASSTHRU[@]} -gt 0 ] && SCRCPY_ARGS+=("${PASSTHRU[@]}")
+  return 0
+}
+
+run_main() {
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  exec 9>"$LOCK_FILE"
+  if ! flock -n 9; then
+    err "camp 已经在运行, 用 camp status 查看; 切换前后: camp front / camp back"
+    trap - EXIT INT TERM
+    exit 1
+  fi
+  if is_main_running; then
+    err "camp 已经在运行 (PID $(main_pid)), 用 camp status 查看, camp stop 停止或 camp restart --front 切换"
+    trap - EXIT INT TERM
+    exit 1
+  fi
+  [ -f "$PID_FILE" ] && rm -f "$PID_FILE" "$SCRCPY_PID_FILE"
+  printf '%s' "$$" >"$PID_FILE"
+
+  if ! ensure_device; then
+    err "加载 $DEV_NAME 设备失败: 请手动执行 sudo modprobe v4l2loopback 后重试"
+    exit 1
+  fi
+
+  save_config
+  build_scrcpy_args
+  if [ "$P_MODE" = "native" ]; then
+    local cam_desc="$P_FACING"
+    [ -n "$P_CAMERA_ID" ] && cam_desc="id=$P_CAMERA_ID($P_FACING)"
+    msg "启动 scrcpy 原生相机($cam_desc, ${P_SIZE}) -> $DEVICE"
+  else
+    msg "启动 scrcpy 屏幕镜像(回退模式) -> $DEVICE (确保手机相机 App 预览中)"
+  fi
+  scrcpy "${SCRCPY_ARGS[@]}" &
+  SCRCPY_PID=$!
+  printf '%s' "$SCRCPY_PID" >"$SCRCPY_PID_FILE"
+  # scrcpy 推流的 loopback 帧率间隔默认是 1/1000s, 会让 OBS 按 1000fps 等帧而超时刷屏;
+  # 等 writer 设定格式后把设备间隔设为目标 fps, OBS 重新打开源时即可协商到正确帧率
+  if [ "$P_MODE" = "native" ] && [ -n "$P_FPS" ]; then
+    (
+      for _ in $(seq 1 50); do
+        v4l2-ctl -d "$DEVICE" --get-fmt-video >/dev/null 2>&1 && break
+        sleep 0.1
+      done
+      v4l2-ctl -d "$DEVICE" --set-parm="$P_FPS" >/dev/null 2>&1
+    ) &
+  fi
+  msg "运行中 (main=$$ scrcpy=$SCRCPY_PID)。电脑应用里选摄像头 $DEV_NAME; Ctrl+C 或 camp stop 停止。"
+
+  wait "$SCRCPY_PID" 2>/dev/null
+  local code=$?
+  [ "$code" -ne 0 ] && msg "scrcpy 已退出 (exit=$code)"
+  exit "$code"
+}
+
+cmd_stop() {
+  local pid="" i=0
+  pid="$(main_pid)" || pid=""
+  if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+    local spid=""
+    [ -f "$SCRCPY_PID_FILE" ] && spid="$(cat "$SCRCPY_PID_FILE" 2>/dev/null)"
+    [ -n "$spid" ] && kill -TERM "$spid" 2>/dev/null
+    rm -f "$PID_FILE" "$SCRCPY_PID_FILE"
+    msg "camp 未在运行(已清理残留状态)"
+    return 0
+  fi
+  msg "正在停止 camp (PID $pid)..."
+  kill -TERM "$pid" 2>/dev/null
+  while [ $i -lt 50 ] && kill -0 "$pid" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -KILL "$pid" 2>/dev/null; sleep 0.3
+  fi
+  sleep 0.2
+  [ -f "$PID_FILE" ] && [ "$(cat "$PID_FILE" 2>/dev/null)" = "$pid" ] && rm -f "$PID_FILE" "$SCRCPY_PID_FILE"
+  msg "已停止"
+}
+
+start_detach() {
+  if is_main_running; then
+    parse_start_args "$@"
+    local want saved
+    want="$(config_str)"; saved="$(saved_config_str)"
+    if [ "$want" = "$saved" ]; then
+      msg "camp 已经在运行 (PID $(main_pid)), 配置相同不重复启动"
+      return 0
+    fi
+    msg "camp 运行中, 配置变化($saved -> $want), 先停止再以新配置启动..."
+    cmd_stop
+    sleep 0.5
+  fi
+  : >"$LOG_FILE" 2>/dev/null || true
+  setsid nohup "$0" _run "$@" >>"$LOG_FILE" 2>&1 </dev/null &
+  local i=0 pid=""
+  while [ $i -lt 100 ]; do
+    if [ -f "$SCRCPY_PID_FILE" ] && [ -f "$PID_FILE" ]; then
+      pid="$(main_pid)" || pid=""
+      if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        msg "已后台启动 (main=$pid)。停止: camp stop | 状态: camp status | 日志: $LOG_FILE"
+        return 0
+      fi
+    fi
+    sleep 0.1; i=$((i + 1))
+  done
+  err "启动失败, 最近日志:"
+  tail -20 "$LOG_FILE" >&2 2>/dev/null
+  return 1
+}
+
+launch() {
+  parse_start_args "$@"
+  if [ "$P_DETACH" = 1 ]; then start_detach "$@"; else run_main; fi
+}
+
+cmd_reset() {
+  parse_start_args "$@" || return $?
+  local facing="$P_FACING" fps="$P_FPS"
+  local start_tokens=(--facing="$facing" -d)
+  [ -n "$fps" ] && start_tokens+=(--fps="$fps")
+  if [ ${#PASSTHRU[@]} -gt 0 ]; then
+    start_tokens+=(--)
+    start_tokens+=("${PASSTHRU[@]}")
+  fi
+  msg "快速重置: 以 facing=$facing fps=${fps:-默认} 重启 camp 并重开 OBS 重新协商格式..."
+  # 顺序关键: 先关 OBS 释放 reader -> 重启 camp 让 writer 设定新格式 -> 确认格式正确 -> 再开 OBS
+  # (设备格式是粘性的, OBS 若在 writer 设定新格式之前打开源, 会按旧格式协商导致画面错乱)
+  local obs_was=0 i=0
+  if pgrep -x obs >/dev/null 2>&1; then
+    obs_was=1
+    local opid; opid="$(pgrep -n -x obs)"
+    msg "先关闭 OBS (PID $opid)..."
+    kill -TERM "$opid" 2>/dev/null
+    while [ $i -lt 16 ] && kill -0 "$opid" 2>/dev/null; do sleep 0.5; i=$((i + 1)); done
+    if kill -0 "$opid" 2>/dev/null; then
+      err "OBS 未能正常退出, 已中止重置; 请手动关闭 OBS 后重试 camp reset"
+      return 1
+    fi
+  fi
+  cmd_stop
+  sleep 0.5
+  start_detach "${start_tokens[@]}" || return 1
+  local exp_w="${P_SIZE%x*}" exp_h="${P_SIZE#*x}" _t=""
+  case "$(resolve_rotate)" in
+    90|270) _t="$exp_w"; exp_w="$exp_h"; exp_h="$_t" ;;
+  esac
+  local f=""
+  i=0
+  while [ $i -lt 80 ]; do
+    f="$(v4l2-ctl -d "$DEVICE" --get-fmt-video 2>/dev/null | awk '/Width\/Height/{print $3; exit}')"
+    [ "$f" = "${exp_w}/${exp_h}" ] && break
+    sleep 0.1; i=$((i + 1))
+  done
+  if [ "$f" != "${exp_w}/${exp_h}" ]; then
+    err "等待 writer 设定格式 ${exp_w}x${exp_h} 超时(当前 ${f:-未知}), 请检查 camp 日志后重试 camp reset"
+    return 1
+  fi
+  [ -n "$fps" ] && v4l2-ctl -d "$DEVICE" --set-parm="$fps" >/dev/null 2>&1
+  sleep 0.5
+  if [ "$obs_was" = 1 ]; then
+    setsid nohup obs >>"$STATE_DIR/obs-reset.log" 2>&1 </dev/null &
+    msg "OBS 已重新启动, 等待其打开 PhoneCam..."
+    sleep 6
+  else
+    msg "OBS 未运行; 下次打开 OBS 时会按当前 camp 格式协商"
+  fi
+  local newlog=""
+  newlog="$(ls -t "$HOME"/.config/obs-studio/logs/*.txt 2>/dev/null | head -1)"
+  if [ -n "$newlog" ] && [ -f "$newlog" ]; then
+    echo "OBS 协商结果:"
+    grep -E 'v4l2-input: (Start capture|Resolution|Framerate)' "$newlog" | tail -3
+    local to; to="$(grep -c 'timed out' "$newlog" 2>/dev/null || true)"
+    echo "OBS 日志 timed out 次数: ${to:-0}"
+  fi
+  msg "重置完成。当前状态:"
+  cmd_status | head -7
+}
+
+cmd_camera() {
+  local candidates=() c comp pkg
+  while read -r c; do [ -n "$c" ] && candidates+=("$c"); done <<EOF
+$(adb shell cmd package resolve-activity --brief -a android.media.action.STILL_IMAGE_CAMERA 2>/dev/null | grep -E '^[a-zA-Z0-9_.]+/[a-zA-Z0-9_.$]+' | tr -d '\r')
+EOF
+  candidates+=("com.google.android.GoogleCamera/com.android.camera.CameraLauncher" "com.android.camera2/com.android.camera.CameraLauncher" "app.grapheneos.camera/.app.CameraActivity" "net.sourceforge.opencamera/.MainActivity" "com.hinnka.mycamera/.MainActivity")
+  for comp in "${candidates[@]}"; do
+    case "$comp" in *ResolverActivity*) continue ;; esac
+    pkg="${comp%%/*}"
+    [ -n "$pkg" ] || continue
+    adb shell pm path "$pkg" >/dev/null 2>&1 || continue
+    adb shell am force-stop "$pkg" 2>/dev/null
+    if adb shell am start -n "$comp" >/dev/null 2>&1 || adb shell am start -a android.media.action.STILL_IMAGE_CAMERA -n "$comp" >/dev/null 2>&1; then
+      sleep 0.8
+      local top
+      top="$(adb shell dumpsys activity activities 2>/dev/null | grep -m1 topResumedActivity)"
+      case "$top" in
+        *"$pkg"*|*camera*|*Camera*) msg "已在手机上打开相机 ($comp)"; return 0 ;;
+      esac
+    fi
+  done
+  err "没找到能直接打开的相机 App, 请在手机上手动打开相机后用 camp screen"
+  return 1
+}
+
+cmd_status() {
+  local rc=0 pid="" spid=""
+  if is_main_running; then
+    pid="$(main_pid)"; echo "状态: 运行中 (main PID $pid)"
+  else
+    echo "状态: 未运行"; rc=1
+  fi
+  [ -f "$SCRCPY_PID_FILE" ] && spid="$(cat "$SCRCPY_PID_FILE" 2>/dev/null)"
+  if [ -n "${spid:-}" ] && kill -0 "$spid" 2>/dev/null; then
+    echo "scrcpy: PID $spid 存活"
+  else
+    echo "scrcpy: 未运行"
+  fi
+  if [ -f "$CONFIG_FILE" ]; then
+    local mode="" facing="" cid="" size="" fps="" rot=""
+    local k v
+    while IFS='=' read -r k v; do
+      case "$k" in MODE) mode="$v" ;; FACING) facing="$v" ;; CAMERA_ID) cid="$v" ;; SIZE) size="$v" ;; FPS) fps="$v" ;; ROTATE) rot="$v" ;; esac
+    done < "$CONFIG_FILE"
+    if [ "$mode" = "screen" ]; then
+      echo "模式: 屏幕镜像(回退)"
+    else
+      [ -z "$rot" ] && { [ "$facing" = "front" ] && rot="90" || rot="0"; }
+      echo "模式: 原生相机 facing=${facing:-back}${cid:+ camera-id=$cid} size=${size:-1280x720}${fps:+ fps=$fps} rotate=$rot"
+    fi
+  fi
+  echo "虚拟摄像头: $(device_ready && echo "存在 $DEVICE ($DEV_NAME)" || echo "不存在 $DEVICE (运行 camp 将加载)")"
+  lsmod | grep -q '^v4l2loopback' && echo "v4l2loopback: 已加载" || echo "v4l2loopback: 未加载"
+  if device_ready; then
+    local fmt
+    fmt="$(v4l2-ctl -d "$DEVICE" --get-fmt-video 2>/dev/null | awk '/Width\/Height/{w=$3} /Pixel Format/{print w, $3; exit}')"
+    echo "当前格式: ${fmt:-未启动推流(运行 camp 后出现)}"
+  fi
+  echo "系统全部摄像头:"
+  v4l2-ctl --list-devices 2>/dev/null | sed 's/^/  /'
+  return $rc
+}
+
+cmd_list() {
+  timeout 20 scrcpy --select-tcpip --list-cameras 2>&1 | grep -E 'camera-id|List of cameras' || {
+    err "列举失败(手机是否在线? 用 adb devices 查看, 无线连接先执行 adb connect <手机IP>:5555)"
+    return 1
+  }
+}
+
+case "${1:-start}" in
+  start|front|back|screen|native)
+    launch "$@"
+    ;;
+  _run)
+    shift
+    parse_start_args "$@"
+    run_main
+    ;;
+  stop) cmd_stop ;;
+  status) cmd_status ;;
+  restart)
+    shift
+    cmd_stop
+    sleep 0.3
+    start_detach "$@"
+    ;;
+  reset) shift; cmd_reset "$@" ;;
+  camera) cmd_camera ;;
+  list|cameras) cmd_list ;;
+  -h|--help|help) usage ;;
+  *)
+    err "未知命令: ${1:-}"
+    usage >&2
+    exit 2
+    ;;
+esac
